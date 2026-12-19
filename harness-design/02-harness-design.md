@@ -8,7 +8,7 @@ Date: 2026-12-19, revised after four skeptic reviews and the user's answers to t
 
 **Principle: kiln is an addition, never a replacement.** The user keeps working in plain Claude Code with their existing `CLAUDE.md`, hooks, skills and settings. kiln adds checks and measurements beside that. Every new model and harness feature reaches the user with no kiln change, and each kiln part is deleted once a lab or community feature does its job.
 
-kiln owns no agent loop. It is one git repository holding Claude Code plugins, gate commands that run without any harness, an eval suite built from the user's own tasks, a small batch runner and an upgrade job. It installs as one Python package on Linux and native Windows, bills through an Anthropic API key under a monthly cap, and delivers draft pull requests on GitHub.
+kiln owns no agent loop. It is one git repository holding Claude Code plugins, gate commands that run without any harness, an eval suite built from the user's own tasks, a small batch runner and an upgrade job. It installs as one Rust binary (stable toolchain) on Linux and native Windows, bills through an Anthropic API key under a monthly cap, and delivers draft pull requests on GitHub.
 
 | Area | Decision |
 |---|---|
@@ -60,12 +60,12 @@ On a failed condition the responsible layer is disabled, or kiln as a whole unti
 6. **Adopt, then wrap, then build.**
 7. **Gates are programs with an exit code** that run without a harness. **Every hook fails open.**
 8. **Documented surfaces only**: plugin files, hook stdin/stdout, headless flags, the JSON result.
-9. **One script language on both systems**: Python 3.12+, standard library only, one package with a console-script entry point. No bash, PowerShell or `.cmd` file.
+9. **One Rust binary on both systems**: stable Rust, a single crate producing `kiln` / `kiln.exe`, a short reviewed dependency list (argument parsing, serde, TOML, JSON, SQLite) with `Cargo.lock` committed. No bash, PowerShell, `.cmd` file or second runtime. The result of every check is one exhaustive enum (`Pass`, `Fail`, `Undecided`, `NotRun`), so no code path can turn an undecided result into a pass without the compiler flagging it.
 
 ## 2. Architecture
 
 ```
-   user: plain `claude`          GitHub Actions / kiln batch / kiln eval: adapters/claude.py
+   user: plain `claude`          GitHub Actions / kiln batch / kiln eval: src/adapters/claude.rs
               +-------------> Claude Code <-------------+
      ---- kiln plugins: kiln-core, -lean, -rust, -cpp, -sql ----
      L1 instructions   the repo's existing CLAUDE.md / AGENTS.md, used as is
@@ -79,7 +79,7 @@ On a failed condition the responsible layer is disabled, or kiln as a whole unti
      L8 upgrade/       pins.toml (versions only), layers.toml, budget.toml
 ```
 
-**Install, once per machine.** `pipx install` or `uv tool install` puts `kiln` (Linux) or `kiln.exe` (Windows) on PATH. `kiln setup` registers the kiln repo as a plugin marketplace and installs the plugins through `claude plugin`. Each manifest sets `defaultEnabled: false` [V], so installing turns nothing on.
+**Install, once per machine.** `cargo install --locked --git <kiln repo>` puts `kiln` (Linux) or `kiln.exe` (Windows) on PATH; the upgrade job also attaches prebuilt binaries for both systems to each tagged release, for containers and machines without a toolchain. `kiln setup` registers the kiln repo as a plugin marketplace and installs the plugins through `claude plugin`. Each manifest sets `defaultEnabled: false` [V], so installing turns nothing on.
 
 **Activation, stated exactly.** `kiln on` runs `claude plugin enable --scope local` for the plugins matching the project's languages. `--scope` names the settings file the command writes [V], so this adds `enabledPlugins` entries to `.claude/settings.local.json`, which is per user and git-ignored. `kiln off` removes exactly those entries. Eval, batch and upgrade runs load plugins with `--plugin-dir`, which lasts one session and writes nothing [V].
 
@@ -89,7 +89,7 @@ On a failed condition the responsible layer is disabled, or kiln as a whole unti
 
 ### 2.1 Linux and Windows
 
-Both are first-class, with identical files and Python code. Whatever needs a Linux kernel runs in a Linux container, which on Windows means a Linux engine inside WSL2 [M].
+Both are first-class, with identical files and the same Rust source. Whatever needs a Linux kernel runs in a Linux container, which on Windows means a Linux engine inside WSL2 [M].
 
 | Layer | Native Windows | Not available there |
 |---|---|---|
@@ -99,7 +99,7 @@ Both are first-class, with identical files and Python code. Whatever needs a Lin
 | L6, L7 | The Linux images, in WSL2 | Windows containers. Unattended MSVC work runs only on a GitHub `windows-latest` runner |
 | L8 | A defined subset on `windows-latest` (7.2) | Container install, red-team suite, Comparator cases |
 
-- **Launch.** An extensionless script cannot be started by name on Windows, and the interpreter name differs per machine [M], so the installer's console-script entry point creates the launcher, and the static `hooks.json` names only `kiln`. `kiln on` refuses to enable hooks when `kiln` is not on PATH. K0a measures hook start time on Windows and checks the PATH of a Claude Code started from the desktop.
+- **Launch.** kiln is a native executable on both systems, so no interpreter or launcher is involved, and the static `hooks.json` names only `kiln`. `kiln on` refuses to enable hooks when `kiln` is not on PATH. K0a measures hook start time on Windows and checks the PATH of a Claude Code started from the desktop.
 - **Honest limit.** Without WSL2 a Windows machine gets plugins, hooks and native gate tiers only. The verdict lists each skipped check as `not run on this OS`; GitHub CI runs them. Flag parity of `claude -p` on Windows is a K0a item [M].
 
 ## 3. Adopt / wrap / build
@@ -207,7 +207,7 @@ deliver = "draft_pr"
 limits = { usd = 5, turns = 120, wall_min = 90 }
 ```
 
-It is read with `tomllib`. Paths go through `Path.expanduser()`; forward slashes work on both systems. An optional `model` line is passed to Claude Code unread; kiln never fills it in.
+It is parsed into typed structs with `serde`; unknown keys are an error. A leading `~` is expanded by kiln; forward slashes work on both systems. An optional `model` line is passed to Claude Code unread; kiln never fills it in.
 
 **Local path (about 550 lines, only for the measured gap):**
 - **Preparation.** If `.kiln.toml` has a `fetch` command (`cargo fetch`, `lake exe cache get`, `vcpkg install`, `conan install`), it runs first in its own container, with network access limited to the hosts that file lists, approved once per repo by the user. No model and no credentials are present.
@@ -332,16 +332,16 @@ Own loop, provider client, compaction, sandbox and policy engine (lab-maintained
 
 | Stage | Content | ~LOC |
 |---|---|---|
-| **K0a** | Package; plugin skeleton; adopted LSP tools; `kiln gate rust`; Lean gate steps 1 to 3; `kiln setup/on/off`; check of every [M] and [S] item on both systems, including hook start time, PATH, workspaces, catalog queries and Verus | 430 |
-| K0b | Adapter with cumulative budget, minimal `kiln eval`, 10 cases, measured cost per run, cache and permission-mode comparisons, `budget.toml`, ledger | 520 |
-| K1 Evals | Miner, statistics, reports, ablation, cheat suite, `layers.toml` | 600 |
-| K2 Upgrade | GitHub workflows, weekly pin rule, conformance with the Windows subset, ledger branch, dependency health, dead-man check | 480 |
-| K3 Batch | Lab-first measurement; then task file, templates, `fetch` step, local container path, draft-PR delivery, red-team suite | 550 |
-| K4 Lean integrity | `lake comparator` construction, cheat cases, old-toolchain fallback | 200 |
-| K5 C++ and SQL | Preset and database command runner, SARIF digest and base cache, shadow containers and catalog snapshots, SQLDiff mapping | 780 |
-| **Core total** | Python, plus about 600 lines of markdown | **3,560** |
+| **K0a** | Crate and CLI skeleton; plugin skeleton; adopted LSP tools; `kiln gate rust`; Lean gate steps 1 to 3; `kiln setup/on/off`; check of every [M] and [S] item on both systems, including hook start time, PATH, workspaces, catalog queries and Verus | 750 |
+| K0b | Adapter with cumulative budget, minimal `kiln eval`, 10 cases, measured cost per run, cache and permission-mode comparisons, `budget.toml`, ledger | 900 |
+| K1 Evals | Miner, statistics, reports, ablation, cheat suite, `layers.toml` | 1,000 |
+| K2 Upgrade | GitHub workflows, weekly pin rule, conformance with the Windows subset, ledger branch, dependency health, dead-man check | 600 |
+| K3 Batch | Lab-first measurement; then task file, templates, `fetch` step, local container path, draft-PR delivery, red-team suite | 900 |
+| K4 Lean integrity | `lake comparator` construction, cheat cases, old-toolchain fallback | 300 |
+| K5 C++ and SQL | Preset and database command runner, SARIF digest and base cache, shadow containers and catalog snapshots, SQLDiff mapping | 1,250 |
+| **Core total** | Rust, plus workflow YAML and about 600 lines of markdown | **about 5,700** |
 
-Owned LOC has a hard cap of 4,000. The Codex bare arm (80) and batch queueing (300) are built only on request.
+Owned LOC has a hard cap of 6,500. The figures are the earlier script estimates scaled by roughly 1.6 for Rust, and are rougher than they look; K0a replaces them with a measured ratio. The Codex bare arm (about 130) and batch queueing (about 500) are built only on request.
 
 ## 11. Risks
 
@@ -370,8 +370,8 @@ Owned LOC has a hard cap of 4,000. The Codex bare arm (80) and batch queueing (3
 | Problem raised | Decision |
 |---|---|
 | M: `kiln on` writes a settings file | Stated exactly: own entries in the git-ignored local file only; `--plugin-dir` for unattended runs |
-| M: `kiln` could not start on Windows | Python package with console-script launcher; hooks name `kiln` only |
-| M: YAML task file against stdlib-only | `task.toml`; sample fixed |
+| M: `kiln` could not start on Windows | Native executable; hooks name `kiln` only (first fixed with a Python launcher, superseded by the Rust decision below) |
+| M: YAML task file | `task.toml`; sample fixed |
 | M: eval budget did not add up | Schedule as a function of `E`; full round only by approved transfer; 80% factor; budget summed across resumed calls |
 | M: two candidates a month against a 7-day bound | Weekly pin on token-free suites plus one 1-USD smoke; `kiln` smoke separate |
 | M: pool could never reach 120 pairs | Pooled across models; 120 pairs or 12 months; three named outcomes |
@@ -384,3 +384,5 @@ Owned LOC has a hard cap of 4,000. The Codex bare arm (80) and batch queueing (3
 | m: Verus and "stable only" | Off by default, K0a check, open question 6 |
 | m: Windows conformance undefined | Subset listed in 7.2 |
 | m: reason for `kiln eval` incomplete | Row rewritten; removal condition in 6.5. Corrected in part: the lab tool already seeds a workspace, so only the grader is the condition |
+
+**Implementation language changed to Rust (2026-12-19, user decision).** kiln is one Rust binary on the stable toolchain instead of a standard-library Python package. Reasons: a single executable removes the interpreter and launcher problem on Windows; check results are an exhaustive enum the compiler enforces; the user reviews the upgrade job's fix pull requests in a language they use daily. Accepted costs: a short dependency list to keep current (the upgrade job runs `cargo update` and `cargo audit` and opens the pull request), roughly 1.6 times the code, a cap raised from 4,000 to 6,500 lines, and a slower first stage. This was not reviewed by a skeptic round; places that still describe script behaviour should be read as the Rust equivalent.
